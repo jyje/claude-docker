@@ -99,6 +99,21 @@ runs:
         grep -F "$EXPECTED" <<< "$OUT" >/dev/null \
           || { echo "::error::claude --version did not report $EXPECTED"; exit 1; }
 
+    - name: Test network sandbox
+      shell: bash
+      env:
+        PUSH: ${{ inputs.push }}
+        IMAGE: ${{ inputs.image }}
+        DIGEST: ${{ steps.build.outputs.digest }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        if [ "$PUSH" = "true" ]; then
+          REF="${IMAGE}@${DIGEST}"
+        else
+          REF="claude-docker:native-check"
+        fi
+        .github/scripts/test-firewall.sh "$REF"
+
     - name: Export digest
       if: ${{ inputs.push == 'true' }}
       shell: bash
