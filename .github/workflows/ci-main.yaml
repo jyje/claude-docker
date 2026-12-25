@@ -11,6 +11,10 @@ on:
       - init-firewall.sh
       - hello.sh
 
+# Jobs get read access only. A job that needs more asks for it itself.
+permissions:
+  contents: read
+
 jobs:
   init:
     name: 🧐 Initialize
@@ -28,9 +32,13 @@ jobs:
 
       - name: Check for --no-ci flag in commit message
         id: check_flag
+        # Pass the message as data. Expanding it inside the script would let a
+        # commit message run as shell code.
+        env:
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
         run: |
           echo "Checking commit message for --no-ci flag..."
-          if echo "${{ github.event.head_commit.message }}" | grep -- '--no-ci'; then
+          if grep -q -- '--no-ci' <<< "$COMMIT_MESSAGE"; then
             echo "Skipping CI"
             echo "skip_ci=true" >> $GITHUB_OUTPUT
           else
@@ -84,6 +92,9 @@ jobs:
             arch: arm64
             runner: ubuntu-26.04-arm
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -102,6 +113,9 @@ jobs:
     name: 📦 Manifest
     needs: [ init, build ]
     runs-on: ubuntu-26.04-arm
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -179,6 +193,9 @@ jobs:
 
       - name: Generate Release Body
         id: release_body
+        # The changelog is built from commit messages, so it is data as well.
+        env:
+          CHANGELOG: ${{ steps.tag_version.outputs.changelog }}
         run: |
           BODY_FILE="release_body.md"
           cat <<EOF > $BODY_FILE
@@ -218,7 +235,7 @@ jobs:
 
           ### Changelog
 
-          ${{ steps.tag_version.outputs.changelog }}
+          ${CHANGELOG}
           EOF
 
       - name: Create Release
