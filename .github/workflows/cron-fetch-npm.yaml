@@ -19,8 +19,12 @@ jobs:
     name: 🔍 Check NPM Version
     runs-on: ubuntu-26.04-arm
     permissions:
-      contents: write
-      pull-requests: write
+      # The App token handles pushes and PR creation; GITHUB_TOKEN only reads
+      # repository/PR state and dispatches or inspects the version check.
+      contents: read
+      pull-requests: read
+      actions: write
+      checks: read
     env:
       # Configurable via the repository variable BASELINE_VERSION (Settings > Secrets and variables > Actions > Variables).
       # Falls back to 2.1.34 if the variable is unset.
@@ -32,20 +36,19 @@ jobs:
       TAG_EXISTS: 'false'
       SHOULD_CREATE_PR: 'false'
     steps:
-      # PRs and pushes made with the default GITHUB_TOKEN are attributed to
-      # github-actions[bot]: they fire no pull_request events, and GitHub's
-      # bot-PR policy requires a manual approval before checks run. An
-      # installation token of our own GitHub App is a trusted, write-access
-      # identity, so pr-version-check starts on its own.
+      # Branches and PRs created with the default GITHUB_TOKEN do not fire
+      # push or pull_request events, so pr-version-check would never start on
+      # a new version PR by itself. An installation token for the jyje-bot
+      # GitHub App is an ordinary, trusted identity: its pushes and PRs start
+      # the PR workflows right away, with no manual approval.
       - name: Generate GitHub App token
         id: app-token
         uses: actions/create-github-app-token@v3
         with:
           client-id: ${{ vars.APP_CLIENT_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
-
-      - name: Export GH_TOKEN for gh CLI steps
-        run: echo "GH_TOKEN=${{ steps.app-token.outputs.token }}" >> "$GITHUB_ENV"
+          permission-contents: write
+          permission-pull-requests: write
 
       - name: Checkout code
         uses: actions/checkout@v7
@@ -86,6 +89,8 @@ jobs:
       - name: Check for existing PR and open version PRs
         if: env.UPDATE_NEEDED == 'true'
         id: check_pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           PR_TITLE="⬆️ dep(claude): update claude version to v${{ env.TARGET_VERSION }}"
           gh pr list --state open --base main --json title > pr_list.json
@@ -134,8 +139,8 @@ jobs:
       - name: Create new branch and update version
         if: env.SHOULD_CREATE_PR == 'true'
         run: |
-          git config --global user.name "jyje-bot"
-          git config --global user.email "jyje-bot@users.noreply.github.com"
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
 
           # Remove any orphaned remote branch left over from a prior run
           # whose PR creation failed (e.g. transient GitHub API errors),
@@ -162,6 +167,8 @@ jobs:
 
       - name: Create PR
         if: env.SHOULD_CREATE_PR == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           MISSING_CHECKLIST=$(sort -V missing_versions.txt | while IFS= read -r v; do echo "- [ ] v$v"; done)
           PR_BODY=$(printf "Automatically created PR to update Claude Code version to v%s\n\nUpstream changelog: https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md\n\nThe \`version-check\` status on this PR builds both platforms natively and should be green before merging.\n\n### Upstream versions not yet built\n\n%s" "${{ env.TARGET_VERSION }}" "$MISSING_CHECKLIST")
@@ -171,3 +178,34 @@ jobs:
             --base main \
             --head version/${{ env.TARGET_VERSION }} \
             --assignee "${{ github.repository_owner }}"
+
+      # A PR this run just opened with the jyje-bot token starts pr-version-check
+      # through its own pull_request event. Dispatching here as well would race
+      # that run before its check is registered and start a duplicate, so this
+      # step only heals a version PR that already existed without the check
+      # (for example one opened before this workflow used the App token).
+      # workflow_dispatch attaches the check run to the branch head commit,
+      # which is the commit the PR points at.
+      - name: Ensure version check has run on the branch
+        if: env.UPDATE_NEEDED == 'true' && env.PR_EXISTS == 'true'
+        env:
+          REPO: ${{ github.repository }}
+          BRANCH: version/${{ env.TARGET_VERSION }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SHA=$(gh api "repos/$REPO/git/ref/heads/$BRANCH" --jq '.object.sha')
+          COUNT=$(gh api "repos/$REPO/commits/$SHA/check-runs?check_name=version-check" --jq '.total_count')
+          if [ "$COUNT" -gt 0 ]; then
+            echo "version-check already reported on $SHA, nothing to do."
+            exit 0
+          fi
+          for attempt in 1 2 3; do
+            if gh workflow run pr-version-check.yaml --repo "$REPO" --ref "$BRANCH"; then
+              echo "Dispatched pr-version-check on $BRANCH."
+              exit 0
+            fi
+            echo "Dispatch attempt $attempt failed, retrying in 10s."
+            sleep 10
+          done
+          echo "::error::Could not dispatch pr-version-check on $BRANCH"
+          exit 1

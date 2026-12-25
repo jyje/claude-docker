@@ -977,9 +977,7 @@ spec:
           # Node.js consumer 스크립트 생성
           cat > /tmp/kafka-consumer.js <<'EOF'
           const { Kafka } = require('kafkajs');
-          const { exec } = require('child_process');
-          const util = require('util');
-          const execPromise = util.promisify(exec);
+          const { spawn } = require('child_process');
           
           const kafka = new Kafka({
             clientId: 'claude-log-analyzer',
@@ -991,10 +989,29 @@ spec:
           let logBuffer = [];
           const BATCH_SIZE = 50;
           
+          // 셸을 거치지 않으므로 로그 내용이 명령으로 해석되지 않습니다.
+          // 프롬프트는 고정 문자열이고, 로그는 stdin으로 claude에 전달합니다.
+          function runClaude(prompt, input) {
+            return new Promise((resolve, reject) => {
+              const child = spawn('claude', ['-p', prompt]);
+              let stdout = '';
+              let stderr = '';
+              child.stdout.on('data', (d) => { stdout += d; });
+              child.stderr.on('data', (d) => { stderr += d; });
+              child.on('error', reject);
+              child.on('close', (code) => {
+                if (code === 0) resolve(stdout);
+                else reject(new Error(stderr || `claude exited with code ${code}`));
+              });
+              child.stdin.end(input);
+            });
+          }
+
           async function analyzeLogs(logs) {
             const logsText = logs.join('\n');
-            const { stdout } = await execPromise(
-              `claude "다음 로그를 분석하고 이상 징후를 식별하세요: ${logsText}"`
+            const stdout = await runClaude(
+              '다음 애플리케이션 로그를 stdin으로 받아 이상 징후를 식별하세요.',
+              logsText
             );
             console.log('=== 분석 결과 ===');
             console.log(stdout);
