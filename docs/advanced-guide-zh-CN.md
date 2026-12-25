@@ -989,9 +989,7 @@ spec:
           # Create Node.js consumer script
           cat > /tmp/kafka-consumer.js <<'EOF'
           const { Kafka } = require('kafkajs');
-          const { exec } = require('child_process');
-          const util = require('util');
-          const execPromise = util.promisify(exec);
+          const { spawn } = require('child_process');
           
           const kafka = new Kafka({
             clientId: 'claude-log-analyzer',
@@ -1003,10 +1001,29 @@ spec:
           let logBuffer = [];
           const BATCH_SIZE = 50;
           
+          // No shell is involved, so log content is never parsed as commands.
+          // The prompt is fixed, and the logs go to claude over stdin.
+          function runClaude(prompt, input) {
+            return new Promise((resolve, reject) => {
+              const child = spawn('claude', ['-p', prompt]);
+              let stdout = '';
+              let stderr = '';
+              child.stdout.on('data', (d) => { stdout += d; });
+              child.stderr.on('data', (d) => { stderr += d; });
+              child.on('error', reject);
+              child.on('close', (code) => {
+                if (code === 0) resolve(stdout);
+                else reject(new Error(stderr || `claude exited with code ${code}`));
+              });
+              child.stdin.end(input);
+            });
+          }
+
           async function analyzeLogs(logs) {
             const logsText = logs.join('\n');
-            const { stdout } = await execPromise(
-              `claude "Analyze these logs and identify anomalies: ${logsText}"`
+            const stdout = await runClaude(
+              'Analyze the application log lines on stdin and identify anomalies.',
+              logsText
             );
             console.log('=== Analysis Result ===');
             console.log(stdout);
