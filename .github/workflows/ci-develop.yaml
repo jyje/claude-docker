@@ -20,6 +20,10 @@ env:
   # removed as a whole.
   DEV_IMAGE_WINDOW_SIZE: 20
 
+# Jobs get read access only. A job that needs more asks for it itself.
+permissions:
+  contents: read
+
 jobs:
   init:
     name: 🧐 Initialize
@@ -33,9 +37,13 @@ jobs:
 
       - name: Check for --no-ci flag in commit message
         id: check_flag
+        # Pass the message as data. Expanding it inside the script would let a
+        # commit message run as shell code.
+        env:
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
         run: |
           echo "Checking commit message for --no-ci flag..."
-          if echo "${{ github.event.head_commit.message }}" | grep -- '--no-ci'; then
+          if grep -q -- '--no-ci' <<< "$COMMIT_MESSAGE"; then
             echo "step_init=false" >> $GITHUB_OUTPUT
           else
             echo "step_init=true" >> $GITHUB_OUTPUT
@@ -60,6 +68,9 @@ jobs:
             arch: arm64
             runner: ubuntu-26.04-arm
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -78,6 +89,9 @@ jobs:
     name: 📦 Manifest
     needs: [ init, build ]
     runs-on: ubuntu-26.04-arm
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -122,6 +136,8 @@ jobs:
     name: 🧹 Cleanup old dev images
     needs: manifest
     runs-on: ubuntu-26.04-arm
+    permissions:
+      packages: write
     steps:
       - name: Delete old dev image versions
         env:
