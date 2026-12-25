@@ -2,7 +2,52 @@
 set -euo pipefail # Exit on error, undefined vars, and pipeline failures
 IFS=$'\n\t' # Stricter word splitting
 
-# 1. Extract Docker DNS info BEFORE any flushing
+# This script fails closed. Outbound traffic is blocked before anything that can
+# fail (DNS lookups, the GitHub API), and allowed destinations are added after.
+# If any step fails, the EXIT trap cuts all traffic except loopback.
+
+has_ipv6() {
+  # Read the file. Files in /proc always report a size of 0, so -s cannot be used.
+  grep -q . /proc/net/if_inet6 2>/dev/null
+}
+
+set_drop_policies() {
+  iptables -P INPUT DROP
+  iptables -P FORWARD DROP
+  iptables -P OUTPUT DROP
+  if has_ipv6; then
+    ip6tables -P INPUT DROP
+    ip6tables -P FORWARD DROP
+    ip6tables -P OUTPUT DROP
+  fi
+}
+
+on_exit() {
+  local status=$?
+  if [ "$status" -eq 0 ]; then
+    return
+  fi
+  if set_drop_policies 2>/dev/null && iptables -F; then
+    iptables -A INPUT -i lo -j ACCEPT
+    iptables -A OUTPUT -o lo -j ACCEPT
+    echo "ERROR: Firewall setup failed. All outbound traffic is now BLOCKED." >&2
+    echo "Fix the problem above and run this script again." >&2
+  else
+    echo "ERROR: Could not change firewall rules. This container is NOT sandboxed." >&2
+    echo "Start it with --cap-add=NET_ADMIN --cap-add=NET_RAW." >&2
+  fi
+  exit "$status"
+}
+trap on_exit EXIT
+
+resolve() {
+  dig +noall +answer A "$1" | awk '$4 == "A" {print $5}'
+}
+
+# 1. Block by default BEFORE anything that can fail
+set_drop_policies
+
+# 2. Extract Docker DNS info BEFORE any flushing
 DOCKER_DNS_RULES=$(iptables-save -t nat | grep "127\.0\.0\.11" || true)
 
 # Flush existing rules and delete existing ipsets
@@ -14,7 +59,7 @@ iptables -t mangle -F
 iptables -t mangle -X
 ipset destroy allowed-domains 2>/dev/null || true
 
-# 2. Selectively restore ONLY internal Docker DNS resolution
+# 3. Selectively restore ONLY internal Docker DNS resolution
 if [ -n "$DOCKER_DNS_RULES" ]; then
   echo "Restoring Docker DNS rules..."
   iptables -t nat -N DOCKER_OUTPUT 2>/dev/null || true
@@ -24,7 +69,6 @@ else
   echo "No Docker DNS rules to restore"
 fi
 
-# First allow DNS and localhost before any restrictions
 # Allow outbound DNS
 iptables -A OUTPUT -p udp --dport 53 -j ACCEPT
 # Allow inbound DNS responses
@@ -36,13 +80,38 @@ iptables -A INPUT -p tcp --sport 22 -m state --state ESTABLISHED -j ACCEPT
 # Allow localhost
 iptables -A INPUT -i lo -j ACCEPT
 iptables -A OUTPUT -o lo -j ACCEPT
+# Allow replies to approved traffic
+iptables -A INPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
+iptables -A OUTPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
 
-# Create ipset with CIDR support
+# The allowlist holds IPv4 addresses only, so IPv6 stays closed except loopback.
+# REJECT makes clients fall back to IPv4 at once instead of timing out.
+if has_ipv6; then
+  ip6tables -F
+  ip6tables -A INPUT -i lo -j ACCEPT
+  ip6tables -A OUTPUT -o lo -j ACCEPT
+  ip6tables -A OUTPUT -j REJECT
+fi
+
+# Create ipset with CIDR support. Destinations work as soon as they are added.
 ipset create allowed-domains hash:net
+iptables -A OUTPUT -m set --match-set allowed-domains dst -j ACCEPT
 
-# Fetch GitHub meta information and aggregate + add their IP ranges
+# Fetch GitHub meta information and aggregate + add their IP ranges. Only the
+# API address itself is reachable at this point.
 echo "Fetching GitHub IP ranges..."
-gh_ranges=$(curl -s https://api.github.com/meta)
+gh_api_ips=$(resolve api.github.com)
+if [ -z "$gh_api_ips" ]; then
+  echo "ERROR: Failed to resolve api.github.com"
+  exit 1
+fi
+while read -r ip; do
+  ipset add -exist allowed-domains "$ip"
+done < <(echo "$gh_api_ips")
+
+gh_ranges=$(curl -s --connect-timeout 10 --max-time 30 \
+  --resolve "api.github.com:443:$(echo "$gh_api_ips" | paste -sd, -)" \
+  https://api.github.com/meta)
 if [ -z "$gh_ranges" ]; then
   echo "ERROR: Failed to fetch GitHub IP ranges"
   exit 1
@@ -60,33 +129,38 @@ while read -r cidr; do
     exit 1
   fi
   echo "Adding GitHub range $cidr"
-  ipset add allowed-domains "$cidr"
+  ipset add -exist allowed-domains "$cidr"
 done < <(echo "$gh_ranges" | jq -r '(.web + .api + .git)[]' | aggregate -q)
 
-# Resolve and add other allowed domains
+# Resolve and add other allowed domains. Claude Code cannot work without the
+# Anthropic API, so that one is required. A missing optional domain only means
+# that it stays blocked.
 for domain in \
-  "registry.npmjs.org" \
   "api.anthropic.com" \
+  "registry.npmjs.org" \
   "sentry.io" \
-  "statsig.anthropic.com" \
   "statsig.com" \
   "marketplace.visualstudio.com" \
   "vscode.blob.core.windows.net" \
   "update.code.visualstudio.com"; do
   echo "Resolving $domain..."
-  ips=$(dig +noall +answer A "$domain" | awk '$4 == "A" {print $5}')
+  ips=$(resolve "$domain" || true)
   if [ -z "$ips" ]; then
-    echo "ERROR: Failed to resolve $domain"
-    exit 1
+    if [ "$domain" = "api.anthropic.com" ]; then
+      echo "ERROR: Failed to resolve $domain"
+      exit 1
+    fi
+    echo "WARNING: Failed to resolve $domain, it stays blocked"
+    continue
   fi
-  
+
   while read -r ip; do
     if [[ ! "$ip" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
       echo "ERROR: Invalid IP from DNS for $domain: $ip"
       exit 1
     fi
     echo "Adding $ip for $domain"
-    ipset add allowed-domains "$ip"
+    ipset add -exist allowed-domains "$ip"
   done < <(echo "$ips")
 done
 
@@ -99,22 +173,8 @@ fi
 
 HOST_NETWORK=$(echo "$HOST_IP" | sed "s/\.[0-9]*$/.0\/24/")
 echo "Host network detected as: $HOST_NETWORK"
-
-# Set up remaining iptables rules
 iptables -A INPUT -s "$HOST_NETWORK" -j ACCEPT
 iptables -A OUTPUT -d "$HOST_NETWORK" -j ACCEPT
-
-# Set default policies to DROP first
-iptables -P INPUT DROP
-iptables -P FORWARD DROP
-iptables -P OUTPUT DROP
-
-# First allow established connections for already approved traffic
-iptables -A INPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
-iptables -A OUTPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
-
-# Then allow only specific outbound traffic to allowed domains
-iptables -A OUTPUT -m set --match-set allowed-domains dst -j ACCEPT
 
 # Explicitly REJECT all other outbound traffic for immediate feedback
 iptables -A OUTPUT -j REJECT --reject-with icmp-admin-prohibited
